@@ -100,7 +100,10 @@ happens to ``NaN`` pixels:
 * ``'interpolate'`` (the default): before the convolution, each ``NaN`` is replaced by the weighted
   mean of the valid pixels around it, using the convolution kernel as the weights. Only valid pixels
   inside the image count. A ``NaN`` with no valid data within reach of the kernel (about five kernel
-  widths) stays ``NaN``.
+  widths) stays ``NaN``. The weights are never narrower than a Gaussian with a FWHM of one pixel, so
+  a ``NaN`` is still filled from its neighbours where the kernel is narrower than that, including
+  along an axis where the target beam matches the input beam and the kernel has no width at all.
+  This only affects the interpolation: the convolution uses the exact kernel.
 * ``'fill'``: each ``NaN`` is replaced by ``fill_value`` (0.0 by default) before the convolution, so
   it counts as real data with that value. ``fill_value`` must be a real number. ``nan`` or ``inf`` is
   allowed too, and leaves those pixels out of the convolution instead of counting them as data.

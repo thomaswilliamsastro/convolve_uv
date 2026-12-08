@@ -8,6 +8,7 @@ from radio_beam import Beam
 from spectral_cube import SpectralCube
 
 from .._numerics import (
+    _MIN_INTERPOLATION_VARIANCE,
     _MIN_INTERPOLATION_WEIGHT,
     _interpolate_nans,
     do_convolution,
@@ -43,6 +44,21 @@ def _weighted_mean_of_valid_neighbours(data: np.ndarray, kernel: np.ndarray) -> 
                     total_weight += weight
         result[y, x] = weighted_sum / total_weight if total_weight > 0 else np.nan
     return result
+
+
+def _sampled_gaussian(covariance: np.ndarray, pad_sigma: float = 8.0) -> np.ndarray:
+    """Sample a unit-sum Gaussian with the given covariance on the pixel grid.
+
+    The half-size is ``pad_sigma`` times the largest standard deviation, as in
+    ``nan_interpolation_kernel``.
+    """
+    half = int(np.ceil(pad_sigma * np.sqrt(np.linalg.eigvalsh(covariance).max())))
+    y, x = np.mgrid[-half : half + 1, -half : half + 1]
+    coords = np.stack([x, y], axis=-1)
+    exponent = -0.5 * np.einsum("...i,ij,...j->...", coords, np.linalg.inv(covariance), coords)
+    kernel: np.ndarray = np.exp(exponent)
+    kernel /= kernel.sum()
+    return kernel
 
 
 NAN_LAYOUTS = {
@@ -128,10 +144,42 @@ class TestNanInterpolationKernel:
         assert np.allclose(cov_anisotropic, anisotropic, atol=5e-2)
         assert np.allclose(cov_rotated, rotated, atol=5e-2)
 
-    def test_nan_interpolation_kernel_degenerate_covariance_raises(self):
-        """Test a degenerate (zero) covariance matrix raises a clear error."""
-        with pytest.raises(ValueError, match="degenerate"):
-            nan_interpolation_kernel(np.zeros((2, 2)))
+    @pytest.mark.parametrize(
+        "covariance",
+        [
+            np.zeros((2, 2)),  # the target beam is the input beam
+            np.diag([4.0, 0.0]),  # equal along y
+            np.diag([0.0, 4.0]),  # equal along x
+            np.array([[2.0, 2.0], [2.0, 2.0]]),  # equal along a diagonal
+            np.array([[2.0, 2.0], [2.0, 2.0 - 1e-15]]),  # the same, rounded to just below zero
+        ],
+    )
+    def test_degenerate_covariance_is_widened_to_the_minimum_width(self, covariance: np.ndarray):
+        """A kernel with no width in some direction is widened there to the minimum width.
+
+        This happens when the target beam matches the input beam along one axis (or all of
+        them), so there is nothing to smooth in that direction. Rounding makes the zero
+        eigenvalue come out slightly positive or slightly negative, and a negative one used
+        to raise "must be positive definite" from ``do_convolution``.
+        """
+        kernel = nan_interpolation_kernel(covariance)
+
+        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+        widened = (eigenvectors * np.maximum(eigenvalues, _MIN_INTERPOLATION_VARIANCE)) @ (
+            eigenvectors.T
+        )
+        assert np.allclose(kernel, _sampled_gaussian(widened), rtol=1e-12, atol=0.0)
+
+    def test_minimum_width_leaves_wider_kernels_unchanged(self):
+        """A kernel at least the minimum width in every direction is not changed."""
+        covariance = np.array([[5.0, 3.0], [3.0, 5.0]])
+        rotation = np.linalg.eigh(covariance)[1]
+        just_wide_enough = (rotation * np.array([_MIN_INTERPOLATION_VARIANCE, 4.0])) @ rotation.T
+
+        for wide in (covariance, just_wide_enough):
+            assert np.allclose(
+                nan_interpolation_kernel(wide), _sampled_gaussian(wide), rtol=1e-12, atol=0.0
+            )
 
     @pytest.mark.parametrize(
         ("covariance", "message"),
@@ -141,7 +189,6 @@ class TestNanInterpolationKernel:
             (np.array([[np.nan, 0.0], [0.0, 1.0]]), "finite 2x2 covariance matrix"),
             (np.array([[1.0, 0.1], [0.0, 1.0]]), "must be symmetric"),
             (np.diag([1.0, -1.0]), "must be positive semidefinite"),
-            (np.diag([1.0, 0.0]), "must be positive definite"),
         ],
     )
     def test_invalid_interpolation_covariance_raises(
@@ -162,17 +209,6 @@ class TestNanInterpolationKernel:
         monkeypatch.setattr(np.linalg, "eigvalsh", fail_eigvalsh)
 
         with pytest.raises(ValueError, match="Unable to evaluate NaN interpolation covariance"):
-            nan_interpolation_kernel(np.eye(2))
-
-    def test_covariance_inverse_error_is_contextual(self, monkeypatch):
-        """A covariance inversion error is reported as a positive-definiteness failure."""
-
-        def fail_inverse(_covariance):
-            raise np.linalg.LinAlgError("test failure")
-
-        monkeypatch.setattr(np.linalg, "inv", fail_inverse)
-
-        with pytest.raises(ValueError, match="must be positive definite"):
             nan_interpolation_kernel(np.eye(2))
 
     def test_nan_interpolation_kernel_size_limit(self):
@@ -214,6 +250,34 @@ class TestNanInterpolationKernel:
         assert np.array_equal(
             nan_interpolation_kernel(np.eye(2) * 1e4, max_half_size=0), np.ones((1, 1))
         )
+
+
+class TestTargetMatchingInputAlongOneAxis:
+    """The target beam may match the input beam along one axis.
+
+    The kernel then has no width along that axis, and rounding decides whether its
+    covariance comes out with a tiny positive or a tiny negative eigenvalue. A negative
+    one used to make NaN interpolation raise "must be positive definite".
+    """
+
+    @pytest.mark.parametrize("pa", [45.0, 135.0])
+    @pytest.mark.parametrize("nan_pixels", [[(10, 10)], [(0, 0)]], ids=["centre", "corner"])
+    def test_nan_is_interpolated(self, pa: float, nan_pixels: list[tuple[int, int]]):
+        """A NaN in an image of ones is interpolated to one, and nothing raises."""
+        beam = Beam(0.85 * u.arcsec, 0.65 * u.arcsec, pa * u.deg)
+        # Same minor axis and position angle, wider major axis
+        target = Beam(0.95 * u.arcsec, 0.65 * u.arcsec, pa * u.deg)
+        size = 21
+        cube = _create_test_cube(x_size=size, y_size=size, vel_size=1, beam=beam)
+        data = np.ones((1, size, size))
+        for y, x in nan_pixels:
+            data[0, y, x] = np.nan
+        image = SpectralCube(data=data, wcs=cube.wcs, beam=beam)[0]
+
+        convolved = do_convolution(image, target, boundary="fill")
+
+        assert np.all(np.isfinite(convolved))
+        assert np.allclose(convolved, 1.0, rtol=0.0, atol=1e-10)
 
 
 class TestNanInterpolationEdges:
