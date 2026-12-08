@@ -36,6 +36,13 @@ _MAX_ARRAY_ELEMENTS = 2**28
 # floating-point noise), so the pixel is left as NaN and excluded from the convolution.
 _MIN_INTERPOLATION_WEIGHT = 1e-6
 
+# The narrowest NaN interpolation kernel, as a variance in pixels squared: a Gaussian with a
+# FWHM of one pixel. Where the target beam matches the input beam along an axis, the kernel has
+# no width along it, so nothing would fill a NaN from that direction. Widening the kernel to
+# this fills it from the neighbouring pixels instead. It only affects the interpolation: the
+# convolution itself uses the exact kernel, so the output beam is unchanged.
+_MIN_INTERPOLATION_VARIANCE = FWHM_TO_SIGMA**2
+
 
 def _validate_pad_sigma(pad_sigma: float) -> float:
     """Return ``pad_sigma`` as a finite, non-negative float.
@@ -246,6 +253,11 @@ def nan_interpolation_kernel(
     covariance matrix (the same one used by :func:`transfer_function`), so it
     correctly captures anisotropic and/or rotated pixel grids.
 
+    In any direction where the covariance is narrower than a Gaussian with a FWHM of one
+    pixel, the kernel is widened to that, so that a NaN is still filled from its
+    neighbouring pixels. This includes a direction with no width at all, as when the
+    target beam matches the input beam along one axis.
+
     Args:
         covariance_xy (np.ndarray): The 2x2 covariance matrix of the kernel in pixel
             (x, y) coordinates.
@@ -262,20 +274,19 @@ def nan_interpolation_kernel(
         np.ndarray: A square, odd-sized, unit-sum 2D Gaussian kernel array.
 
     Raises:
-        ValueError: If the covariance is invalid or degenerate, or if the kernel
-            would be larger than the maximum supported array size.
+        ValueError: If the covariance is invalid (not a finite, symmetric, positive
+            semidefinite 2x2 matrix), or if the kernel would be larger than the maximum
+            supported array size.
     """
     pad_sigma = _validate_pad_sigma(pad_sigma)
     covariance_xy = _validate_covariance(covariance_xy, "NaN interpolation covariance")
-    eigenvalues = np.linalg.eigvalsh(covariance_xy)
-    sigma_max = np.sqrt(max(float(eigenvalues.max()), 0.0))
-    if sigma_max <= 0:
-        raise ValueError(
-            "The kernel covariance matrix is degenerate, so no NaN interpolation "
-            "kernel is available"
-        )
-    if eigenvalues.min() <= 0:
-        raise ValueError("The NaN interpolation covariance must be positive definite")
+    # Widen the kernel to the minimum width in any direction where it is narrower,
+    # including one where it has no width at all, which rounding can leave a hair below zero.
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance_xy)
+    if eigenvalues.min() < _MIN_INTERPOLATION_VARIANCE:
+        eigenvalues = np.maximum(eigenvalues, _MIN_INTERPOLATION_VARIANCE)
+        covariance_xy = (eigenvectors * eigenvalues) @ eigenvectors.T
+    sigma_max = np.sqrt(float(eigenvalues.max()))
 
     with np.errstate(over="ignore"):
         half_size = max(float(np.ceil(pad_sigma * sigma_max)), 1.0)
@@ -291,10 +302,8 @@ def nan_interpolation_kernel(
     y, x = np.mgrid[-half_size : half_size + 1, -half_size : half_size + 1]
     coords = np.stack([x, y], axis=-1).astype(float)
 
-    try:
-        inv_cov = np.linalg.inv(covariance_xy)
-    except np.linalg.LinAlgError as error:
-        raise ValueError("The NaN interpolation covariance must be positive definite") from error
+    # Every eigenvalue is now at least the minimum variance, so the inverse exists
+    inv_cov = np.linalg.inv(covariance_xy)
     exponent = -0.5 * np.einsum("...i,ij,...j->...", coords, inv_cov, coords)
     kernel: np.ndarray = np.exp(exponent)
     kernel /= kernel.sum()
@@ -434,7 +443,10 @@ def do_convolution(
               values using the kernel as an interpolation function. Only valid pixels
               inside the image are used. A ``NaN`` with no valid data within reach of
               the kernel (about five kernel widths) stays ``NaN`` and is excluded from
-              the convolution. Note that if the kernel has a sum equal to zero, NaN
+              the convolution. For the interpolation only, the kernel is widened to a FWHM
+              of one pixel in any direction where it is narrower, so a ``NaN`` is filled from
+              its neighbours even where the target beam matches the input beam along one
+              axis. Note that if the kernel has a sum equal to zero, NaN
               interpolation is not possible and will raise an exception. If the input
               and target beams are identical, the data are returned unchanged because
               no interpolation kernel is available.
