@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Dependencies
+
+- Bump `astral-sh/setup-uv` from 10.3.3 to 10.4.2 ([#93](https://github.com/thomaswilliamsastro/convolve_uv/pull/93))
+
 ## [0.5.1] - 2026-12-08
 
 ### Added
