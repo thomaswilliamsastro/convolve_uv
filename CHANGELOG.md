@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Dependencies
+
+- Bump `stefanzweifel/git-auto-commit-action` from 7.2.1 to 7.3.1 ([#94](https://github.com/thomaswilliamsastro/convolve_uv/pull/94))
+- Bump `astral-sh/setup-uv` from 10.3.3 to 10.4.2 ([#94](https://github.com/thomaswilliamsastro/convolve_uv/pull/94))
+
 ## [0.5.1] - 2026-12-08
 
 ### Added
